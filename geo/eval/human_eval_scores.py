@@ -9,10 +9,11 @@ Every document has one section per image:
     <model name>: <generated text>  (one line per model)
     table: Descrição | Nota (1-5) | Observações, with rows "modelo 1", "modelo 2", ...
 "modelo N" is the N-th model line of the section. Scores use a decimal comma; empty scores are skipped.
+Blind documents (human_eval_docx.py --blind) have "modelo N: <generated text>" lines; the run names come from the key
+in the document's custom properties or, if the document lost them, from the saved key (--keys <out>_key.json).
 
 Images are checked for duplicates both by ID and by the bytes of the embedded picture, within and across documents.
-By default only the first occurrence of a duplicated image is used in the metrics (--keep_duplicates uses all).
-
+By default only the first occurrence of a duplicated image is used in the metrics (--keep_duplicates uses all)P
 Usage:
     python geo/eval/human_eval_scores.py --input resultados/primeiro
     python geo/eval/human_eval_scores.py --input resultados/primeiro --csv resultados/primeiro/scores.csv
@@ -20,6 +21,7 @@ Usage:
 import csv
 import glob
 import hashlib
+import json
 import os
 import re
 import statistics
@@ -54,10 +56,19 @@ def image_hashes(archive):
     return hashes
 
 
-def parse_document(path):
-    """One dict per image section: id, image hash, model names and scores (None when empty)."""
+def custom_properties(archive):
+    """{name: text} of the document's custom properties."""
+    if 'docProps/custom.xml' not in archive.namelist():
+        return {}
+    return {p.get('name'): ''.join(p.itertext()).strip() for p in ET.fromstring(archive.read('docProps/custom.xml'))}
+
+
+def parse_document(path, keys=()):
+    """One dict per image section: id, image hash, model names and scores (None when empty).
+    keys: saved keys of blind documents, used when the document has no key in its properties."""
     with zipfile.ZipFile(path) as archive:
         hashes = image_hashes(archive)
+        properties = custom_properties(archive)
         body = ET.fromstring(archive.read('word/document.xml')).find(W + 'body')
 
     sections = []
@@ -88,6 +99,21 @@ def parse_document(path):
                     raise ValueError(f"{section['file']} {section['id']}: table row 'modelo {n}' but only "
                                      f"{len(section['models'])} model descriptions")
                 section['scores'][section['models'][n - 1]] = parse_score(cells[1]) if len(cells) > 1 else None
+
+    # blind document: "modelo N" -> run name, from the key of human_eval_docx.py --blind
+    if 'run 1' not in properties and any(m.lower().startswith('modelo') for s in sections for m in s['models']):
+        # key lost: the saved key that has every image of the document
+        matching = [k for k in keys if all(s['id'] in k for s in sections)]
+        if not matching:
+            raise ValueError(f'{os.path.basename(path)} is a blind document without its key; give the saved key '
+                             'with --keys')
+        properties = matching[0]
+    for section in sections:
+        if section['id'] in properties and 'run 1' in properties:
+            names = [properties[f'run {j}'] for j in properties[section['id']].split(',')]
+            real = dict(zip((f'modelo {i}' for i in range(1, len(names) + 1)), names))
+            section['models'] = [real.get(m, m) for m in section['models']]
+            section['scores'] = {real.get(m, m): v for m, v in section['scores'].items()}
     return sections
 
 
@@ -122,10 +148,16 @@ if __name__ == '__main__':
     parser.add_argument('--input', default='resultados/primeiro', help='folder with the evaluation .docx files')
     parser.add_argument('--keep_duplicates', action='store_true', help='use every occurrence of duplicated images')
     parser.add_argument('--csv', default=None, help='also save the extracted scores to this csv')
+    parser.add_argument('--keys', nargs='+', default=[],
+                        help='saved keys (<out>_key.json) of blind documents that lost the key in their properties')
     args = parser.parse_args()
 
+    keys = []
+    for file in args.keys:
+        with open(file, 'r', encoding='utf-8') as fp:
+            keys.append(json.load(fp))
     files = sorted(f for f in glob.glob(os.path.join(args.input, '*.docx')) if not os.path.basename(f).startswith('~$'))
-    sections = [s for f in files for s in parse_document(f)]
+    sections = [s for f in files for s in parse_document(f, keys)]
     models = list(dict.fromkeys(m for s in sections for m in s['models']))
     print(f'{len(sections)} images in {len(files)} files: ' +
           ', '.join(f"{os.path.basename(f)} ({sum(s['file'] == os.path.basename(f) for s in sections)})" for f in files))

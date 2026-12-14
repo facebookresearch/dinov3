@@ -17,7 +17,8 @@ Every step:
     3. the scores are gathered back; policy ranks compute group-normalised advantages and take one step
 
 The captioning model starts from an SFT output folder (config.yaml + <ckpt>_checkpoint.pt, as written by
-trainFossilVL.py). --out_dir receives config.yaml and last_checkpoint.pt in the same format, so generate.py
+trainFossilVL.py). --out_dir receives config.yaml, last_checkpoint.pt and best_checkpoint.pt (highest mean training
+reward over the --save_every steps before a save) in the same format, so generate.py
 works on it unchanged, plus log.jsonl, samples.jsonl and rl_state.pt (for --resume).
 
 Labels are the 'labels' of each sample of the split file (--split_file, or the --split of config.yaml).
@@ -375,10 +376,13 @@ def policy_step(step, batch, model, ref, conf, pools, optimizer, params, env, ar
     return local, groups
 
 
-def save(model, optimizer, step, args):
+def save(model, optimizer, step, args, best_reward, is_best):
     # trained weights only (e.g. LoRA adapters and projection), plus every weight loaded from the SFT checkpoint
     save_checkpoint(model, os.path.join(args.out_dir, 'last_checkpoint.pt'))
-    torch.save({'step': step, 'optimizer': optimizer.state_dict()}, os.path.join(args.out_dir, 'rl_state.pt'))
+    if is_best:
+        save_checkpoint(model, os.path.join(args.out_dir, 'best_checkpoint.pt'))
+    torch.save({'step': step, 'optimizer': optimizer.state_dict(), 'best_reward': best_reward},
+               os.path.join(args.out_dir, 'rl_state.pt'))
 
 
 def run_policy(env, args):
@@ -412,12 +416,14 @@ def run_policy(env, args):
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
 
     start = 0
+    best_reward = float('-inf')  # best mean reward over the steps between two saves (best_checkpoint.pt)
     state_path = os.path.join(args.out_dir, 'rl_state.pt')
     if args.resume and os.path.exists(state_path):
         load_checkpoint(model, os.path.join(args.out_dir, 'last_checkpoint.pt'))
         state = torch.load(state_path, map_location='cpu')
         optimizer.load_state_dict(state['optimizer'])
         start = state['step']
+        best_reward = state.get('best_reward', best_reward)
 
     is_main = env['rank'] == env['policy_ranks'][0]
     if is_main:
@@ -439,6 +445,7 @@ def run_policy(env, args):
     dist.broadcast_object_list([start, total_steps], src=env['policy_ranks'][0])  # tells the judges how long
     torch.manual_seed(args.seed + env['rank'])
 
+    window = []  # rewards of the steps since the last save
     for step in range(start, total_steps):
         batch = [dataset[i] for i in batch_indices(len(dataset), step, env, args, steps_per_epoch)]
         local, groups = policy_step(step, batch, model, ref, conf, dataset.pools, optimizer, params, env, args)
@@ -464,8 +471,15 @@ def run_policy(env, args):
                                         'reference': g['sample']['reference'], 'labels': g['sample']['labels'],
                                         'completions': g['texts'], 'rewards': g['rewards']},
                                        ensure_ascii=False) + '\n')
+            window.append(record['reward'])
             if (step + 1) % args.save_every == 0 or step + 1 == total_steps:
-                save(model, optimizer, step + 1, args)
+                mean_reward = sum(window) / len(window)
+                is_best = mean_reward > best_reward
+                best_reward = max(best_reward, mean_reward)
+                save(model, optimizer, step + 1, args, best_reward, is_best)
+                print(f'step {step + 1}: saved, mean reward of the last {len(window)} steps {mean_reward:.4g}'
+                      + (' (best)' if is_best else f' (best {best_reward:.4g})'), flush=True)
+                window = []
 
 
 def run_judge(env, args):
