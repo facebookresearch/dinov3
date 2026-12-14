@@ -4,6 +4,7 @@ in the layout read by human_eval_scores.py (one section per image):
     <ID>.png
     [image]
     original: <reference text>
+    Labels: {...}                  (with --dataset: the image's labels of the --campo categories)
     <run name>: <generated text>   (one line per run, in the order of --runs)
     table: Descrição | Nota (1-5) | Observações, with rows "modelo 1", "modelo 2", ...
 
@@ -20,9 +21,11 @@ loses its properties).
     python geo/eval/human_eval_docx.py --runs <run dir> <run dir> --n 20 --out resultados/avaliacao.docx
     python geo/eval/human_eval_docx.py --runs <run dir> <run dir> --split test --ckpt best --image_root /path/to/images
     python geo/eval/human_eval_docx.py --runs <run dir> <run dir> --n 20 --blind --out resultados/avaliacao_cega.docx
+    python geo/eval/human_eval_docx.py --runs <run dir> <run dir> --dataset /path/to/Dataset/v4/val.csv --out ...
 
 Needs python-docx (pip install python-docx).
 """
+import ast
 import json
 import os
 import random
@@ -30,11 +33,24 @@ import sys
 from argparse import ArgumentParser
 from xml.sax.saxutils import escape
 
+import pandas as pd
 from docx import Document
 from docx.opc.constants import CONTENT_TYPE, RELATIONSHIP_TYPE
 from docx.opc.packuri import PackURI
 from docx.opc.part import Part
 from docx.shared import Cm
+
+# label categories of each campo
+LABEL_MAP = {'composition': ['Constituintes Principais', 'Constituintes Secundários', 'Gênese', 'Tamanho do Elemento',
+                             'Comp. Atual do Elemento', 'Acessórios', 'Núcleo do Esferulito'],
+             'classification': ['litologia_microscopica'],
+             'texture': ['Estrutura/Textura', 'Granulação <2 mm', 'Granulação modal principal (mm)',
+                         'Granulação secundária (mm)', 'Seleção', 'Empacotamento', 'Arranjo', 'Matriz', 'Tipo de Matriz',
+                         'Matriz (Dunham 1962)', 'Tipo de Laminação', 'Laminação Caracterizada Por',
+                         'Proporção Cascalho/Areia/Lama', 'Tipo Contato entre Partic.', 'Tamanho do Cristal',
+                         'Integridade das Conchas', 'Orientação das Conchas'],
+             'porosity': ['Tipo(s) de Poro(s)', 'Estimativa Visual', 'Tam. Modal do(s) Poro(s)'],
+             'diagenesis': ['Eventos Diagenéticos', 'Cimento', 'Espaço Interconstituintes']}
 
 
 def caption_file(path, split, campo, ckpt):
@@ -87,6 +103,8 @@ def main():
     parser.add_argument('--ckpt', default='last', help='run folders: checkpoint of the generated-captions file')
     parser.add_argument('--image_root', default=None,
                         help='folder with the images, when the paths in the json are not valid here (file names are kept)')
+    parser.add_argument('--dataset', default=None,
+                        help='dataset csv (image_id, labels columns) to add the labels of the --campo categories')
     parser.add_argument('--image_width', default=15.24, type=float, help='image width in cm')
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--blind', action='store_true',
@@ -113,6 +131,11 @@ def main():
     rng = random.Random(args.seed)
     sample = rng.sample(common, args.n)
 
+    labels = None
+    if args.dataset:
+        dataset = pd.read_csv(args.dataset)
+        labels = dict(zip(dataset['image_id'], dataset['labels']))
+
     doc = Document()
     names = list(captions)
     key_properties = {f'run {i}': name for i, name in enumerate(names, 1)}
@@ -125,6 +148,12 @@ def main():
         doc.add_paragraph(os.path.basename(image), style='Heading 1')
         doc.add_picture(image, width=Cm(args.image_width))
         doc.add_paragraph(f'original: {reference}')
+        if labels is not None:
+            image_id = os.path.splitext(os.path.basename(image))[0]
+            if image_id not in labels:
+                sys.exit(f'image {image_id} not found in {args.dataset}')
+            campo_labels = {k: v for k, v in ast.literal_eval(labels[image_id]).items() if k in LABEL_MAP[args.campo]}
+            doc.add_paragraph(f'Labels: {json.dumps(campo_labels, ensure_ascii=False, indent=4)}')
         order = rng.sample(range(len(names)), len(names)) if args.blind else range(len(names))
         for i, j in enumerate(order, 1):
             doc.add_paragraph(f'{f"modelo {i}" if args.blind else names[j]}: {captions[names[j]][key][2]}')
