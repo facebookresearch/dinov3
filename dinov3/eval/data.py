@@ -60,6 +60,15 @@ def get_labels(dataset) -> torch.Tensor:
     else:
         # Target transform is applied in this case
         labels = [dataset[i][1] for i in range(len(dataset))]
+    # ImageNet targets are a strided field of a read-only memory map. Make one
+    # independent copy for the cache instead of allocating a tensor per sample.
+    if (
+        type(labels) in (np.ndarray, np.memmap)
+        and labels.ndim == 1
+        and labels.size
+        and np.can_cast(labels.dtype, np.int64)
+    ):
+        return torch.as_tensor(labels.astype(np.int64, subok=False))
     return torch.stack([torch.tensor(label, dtype=int) for label in labels])
 
 
